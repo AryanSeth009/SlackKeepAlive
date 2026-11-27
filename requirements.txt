@@ -1,0 +1,4 @@
+# Slack Keep Alive — runtime dependencies
+# PyQt6 only. Pinned because 6.12.x is the line this app is built and tested
+# against; the Qt6 wheel is large (~78 MB) and this is the only download.
+PyQt6==6.12.0
