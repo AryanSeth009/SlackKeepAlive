@@ -17,7 +17,7 @@ import sys
 import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -29,7 +29,7 @@ from PyQt6.QtGui import (
     QPainterPath, QPalette, QPen, QPixmap, QRadialGradient,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QAbstractButton, QFrame, QGraphicsDropShadowEffect,
+    QApplication, QAbstractButton, QComboBox, QFrame, QGraphicsDropShadowEffect,
     QHBoxLayout, QLabel, QMainWindow, QMenu, QPushButton, QScrollArea,
     QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -273,6 +273,11 @@ class Settings:
     keep_awake: bool = True
     bring_slack_forward: bool = False
     start_with_windows: bool = True
+    # Active hours: work only inside this window, on these weekdays.
+    schedule_enabled: bool = False
+    schedule_start: int = 9 * 60          # minutes since midnight
+    schedule_end: int = 18 * 60
+    schedule_days: list = field(default_factory=lambda: list(range(7)))   # Mon=0
     day: str = field(default_factory=lambda: date.today().isoformat())
     checks: int = 0
     nudges: int = 0
@@ -286,6 +291,9 @@ class Settings:
                     setattr(self, key, raw[key])
         except Exception:
             pass
+        self.schedule_start = min(1439, max(0, int(self.schedule_start)))
+        self.schedule_end = min(1440, max(0, int(self.schedule_end)))
+        self.schedule_days = sorted({int(d) for d in self.schedule_days if 0 <= int(d) <= 6}) or [0, 1, 2, 3, 4, 5, 6]
         # A new day starts a new tally.
         if self.day != date.today().isoformat():
             self.day = date.today().isoformat()
@@ -297,6 +305,40 @@ class Settings:
             SETTINGS.write_text(json.dumps(self.__dict__, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+
+def in_active_window(now: datetime, start: int, end: int, days: list[int]) -> bool:
+    """Whether `now` falls inside the active-hours window.
+
+    Overnight windows (18:00 to 02:00) belong to the day they start on, so the
+    small hours of Tuesday are covered by Monday's selection.
+    """
+    minute = now.hour * 60 + now.minute
+    weekday = now.weekday()
+    if start == end:                       # zero-length means "all day"
+        return True
+    if start < end:
+        return weekday in days and start <= minute < end
+    if minute >= start:                    # evening part, on the selected day
+        return weekday in days
+    if minute < end:                       # small hours, owned by the day before
+        return ((weekday - 1) % 7) in days
+    return False
+
+
+def seconds_until_active(now: datetime, start: int, end: int, days: list[int]) -> int:
+    """Seconds until the next moment the window opens (0 when already open)."""
+    if in_active_window(now, start, end, days):
+        return 0
+    for offset in range(0, 8):
+        candidate_day = (now.weekday() + offset) % 7
+        if candidate_day not in days:
+            continue
+        opens = now.replace(hour=start // 60, minute=start % 60, second=0, microsecond=0)
+        opens = opens + timedelta(days=offset)
+        if opens > now:
+            return int((opens - now).total_seconds())
+    return 0
 
 
 # ── Autostart ────────────────────────────────────────────────────────────────
@@ -426,11 +468,14 @@ class Ring(QWidget):
         self.progress = 0.0          # 0..1 of the interval elapsed
         self.caption = "05:00"
         self.state = "running"       # running | paused | idle
+        self.label = "UNTIL NEXT CHECK"
 
-    def set_state(self, progress: float, caption: str, state: str) -> None:
+    def set_state(self, progress: float, caption: str, state: str, label: str | None = None) -> None:
         self.progress = max(0.0, min(1.0, progress))
         self.caption = caption
         self.state = state
+        if label:
+            self.label = label
         self.update()
 
     def paintEvent(self, _event):
@@ -472,8 +517,7 @@ class Ring(QWidget):
         p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.caption)
         p.setPen(QColor(MUTED))
         p.setFont(ui_font(8, QFont.Weight.DemiBold))
-        label = "PAUSED" if self.state == "paused" else "UNTIL NEXT CHECK"
-        p.drawText(rect.adjusted(0, 58, 0, 0), Qt.AlignmentFlag.AlignCenter, label)
+        p.drawText(rect.adjusted(0, 58, 0, 0), Qt.AlignmentFlag.AlignCenter, self.label)
         p.end()
 
 
@@ -730,7 +774,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Slack Keep Alive")
         self.setMinimumSize(1020, 700)
-        self.resize(1160, 790)
+        self.resize(1160, 820)
         self.setWindowIcon(make_app_icon())
         self.setStyleSheet(self._window_css())
 
@@ -850,7 +894,7 @@ class MainWindow(QMainWindow):
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
         right_scroll.setWidget(right_host)
-        body.addWidget(right_scroll, 1)
+        self.right_scroll = right_scroll
 
         # status strip
         strip = Card(alt=True)
@@ -859,11 +903,17 @@ class MainWindow(QMainWindow):
         strip_layout.setSpacing(10)
         self.chip_slack = Chip("Slack", "checking…", "muted")
         self.chip_threshold = Chip("Idle threshold", f"{self.settings.interval_minutes} min", "banana")
+        self.chip_schedule = Chip("Active hours", "any time", "muted")
         self.chip_sleep = Chip("Sleep prevention", "on" if self.settings.keep_awake else "off",
                                "ok" if self.settings.keep_awake else "muted")
-        for chip in (self.chip_slack, self.chip_threshold, self.chip_sleep):
+        for chip in (self.chip_slack, self.chip_threshold, self.chip_schedule, self.chip_sleep):
             strip_layout.addWidget(chip, 1)
-        right.addWidget(strip)
+
+        right_column = QVBoxLayout()
+        right_column.setSpacing(16)
+        right_column.addWidget(strip)
+        right_column.addWidget(right_scroll, 1)
+        body.addLayout(right_column, 1)
 
         # activity card
         activity = Card()
@@ -882,15 +932,15 @@ class MainWindow(QMainWindow):
         head.addWidget(clear)
         act_layout.addLayout(head)
         self.timeline = Timeline()
-        self.timeline.setMaximumHeight(340)
+        self.timeline.setMaximumHeight(168)
         act_layout.addWidget(self.timeline, 1)
         right.addWidget(activity, 1)
 
         # settings card
         settings_card = Card()
         set_layout = QVBoxLayout(settings_card)
-        set_layout.setContentsMargins(22, 18, 22, 18)
-        set_layout.setSpacing(12)
+        set_layout.setContentsMargins(22, 14, 22, 14)
+        set_layout.setSpacing(8)
         set_title = QLabel("Settings")
         set_title.setFont(ui_font(11, QFont.Weight.Bold))
         set_title.setStyleSheet(f"color: {TEXT};")
@@ -931,6 +981,104 @@ class MainWindow(QMainWindow):
         interval_row.addWidget(hint)
         set_layout.addLayout(interval_row)
         self._paint_interval_choice()
+
+        # active hours
+        rule = QFrame()
+        rule.setFixedHeight(1)
+        rule.setStyleSheet(f"QFrame {{ background: {BORDER}; border: none; }}")
+        set_layout.addSpacing(2)
+        set_layout.addWidget(rule)
+
+        self.toggle_schedule = self._row(set_layout, "Active hours only",
+                                          "Work only inside this window; paused outside it.",
+                                          self.settings.schedule_enabled)
+        self.toggle_schedule.toggled.connect(self._toggle_schedule)
+
+        hours_row = QHBoxLayout()
+        hours_row.setSpacing(6)
+        combo_style = f"""
+            QComboBox {{
+                background: {CARD_ALT}; color: {TEXT};
+                border: 1px solid {BORDER}; border-radius: 9px;
+                padding: 0 6px;
+            }}
+            QComboBox:hover {{ border-color: #E2D3B4; }}
+            QComboBox:disabled {{ color: {FAINT}; background: {BG_DEEP}; }}
+            QComboBox::drop-down {{ width: 14px; border: none; }}
+            QComboBox QAbstractItemView {{
+                background: {CARD}; color: {TEXT};
+                border: 1px solid {BORDER};
+                selection-background-color: {ACCENT_SOFT};
+                selection-color: {TEXT};
+                outline: none;
+            }}
+        """
+
+        def make_time_combo(values: list[str], current: str) -> QComboBox:
+            combo = QComboBox()
+            combo.addItems(values)
+            combo.setCurrentText(current)
+            combo.setFixedSize(62, 32)
+            combo.setCursor(Qt.CursorShape.PointingHandCursor)
+            combo.setStyleSheet(combo_style)
+            combo.currentTextChanged.connect(self._schedule_changed)
+            return combo
+
+        start_h, start_m = divmod(self.settings.schedule_start, 60)
+        end_h, end_m = divmod(self.settings.schedule_end, 60)
+        self.start_hour = make_time_combo([f"{h:02d}" for h in range(24)], f"{start_h:02d}")
+        self.start_minute = make_time_combo([f"{m:02d}" for m in range(0, 60, 5)], f"{start_m // 5 * 5:02d}")
+        self.end_hour = make_time_combo([f"{h:02d}" for h in range(24)], f"{end_h:02d}")
+        self.end_minute = make_time_combo([f"{m:02d}" for m in range(0, 60, 5)], f"{end_m // 5 * 5:02d}")
+
+        between = QLabel("to")
+        between.setFont(ui_font(9))
+        between.setStyleSheet(f"color: {MUTED};")
+        colon = QLabel(":")
+        colon.setFont(mono_font(9, QFont.Weight.Bold))
+        colon.setStyleSheet(f"color: {MUTED};")
+
+        hours_row.addWidget(self.start_hour)
+        hours_row.addWidget(colon)
+        hours_row.addWidget(self.start_minute)
+        hours_row.addSpacing(6)
+        hours_row.addWidget(between)
+        hours_row.addSpacing(6)
+        colon2 = QLabel(":")
+        colon2.setFont(mono_font(9, QFont.Weight.Bold))
+        colon2.setStyleSheet(f"color: {MUTED};")
+        hours_row.addWidget(self.end_hour)
+        hours_row.addWidget(colon2)
+        hours_row.addWidget(self.end_minute)
+        hours_row.addStretch(1)
+        set_layout.addLayout(hours_row)
+
+        days_row = QHBoxLayout()
+        days_row.setSpacing(6)
+        self.day_buttons: dict[int, Button] = {}
+        for index, letter in enumerate(("M", "T", "W", "T", "F", "S", "S")):
+            day_button = Button(letter)
+            day_button.setCheckable(True)
+            day_button.setFixedSize(30, 30)
+            day_button.setFont(ui_font(8, QFont.Weight.Bold))
+            day_button.setToolTip(("Monday", "Tuesday", "Wednesday", "Thursday",
+                                   "Friday", "Saturday", "Sunday")[index])
+            day_button.clicked.connect(lambda _=False, i=index: self._toggle_day(i))
+            self.day_buttons[index] = day_button
+            days_row.addWidget(day_button)
+        days_row.addStretch(1)
+        self.weekdays_button = Button("Weekdays", "quiet")
+        self.weekdays_button.setFixedHeight(30)
+        self.weekdays_button.clicked.connect(lambda: self._set_days([0, 1, 2, 3, 4]))
+        self.alldays_button = Button("All", "quiet")
+        self.alldays_button.setFixedHeight(30)
+        self.alldays_button.clicked.connect(lambda: self._set_days([0, 1, 2, 3, 4, 5, 6]))
+        days_row.addWidget(self.weekdays_button)
+        days_row.addWidget(self.alldays_button)
+        set_layout.addLayout(days_row)
+        self._paint_days()
+        self._sync_schedule_controls()
+
         right.addWidget(settings_card)
         right.addStretch(1)
 
@@ -1017,18 +1165,106 @@ class MainWindow(QMainWindow):
 
     # -- state --------------------------------------------------------------
 
+    def _scheduled(self) -> bool:
+        """Whether the clock is inside the configured active hours."""
+        if not self.settings.schedule_enabled:
+            return True
+        return in_active_window(datetime.now(), self.settings.schedule_start,
+                                self.settings.schedule_end, self.settings.schedule_days)
+
+    def _active(self) -> bool:
+        """Working right now: not paused by hand, and inside active hours."""
+        return (not self.settings.paused) and self._scheduled()
+
+    def _toggle_schedule(self, on: bool) -> None:
+        self.settings.schedule_enabled = on
+        self._sync_schedule_controls()
+        self.timeline.add("Active hours on" if on else "Active hours off - runs any time", "ok")
+        self._apply_state()
+        self._refresh_chips()
+        self.settings.save()
+
+    def _schedule_changed(self, *_args) -> None:
+        try:
+            self.settings.schedule_start = (int(self.start_hour.currentText()) * 60
+                                            + int(self.start_minute.currentText()))
+            self.settings.schedule_end = (int(self.end_hour.currentText()) * 60
+                                          + int(self.end_minute.currentText()))
+        except (ValueError, AttributeError):
+            return
+        self.timeline.add(f"Active hours {self._schedule_summary()}", "ok")
+        self._apply_state()
+        self._refresh_chips()
+        self.settings.save()
+
+    def _toggle_day(self, index: int) -> None:
+        days = set(self.settings.schedule_days)
+        days.symmetric_difference_update({index})
+        if not days:                      # a week with no days would never run
+            days = {index}
+        self.settings.schedule_days = sorted(days)
+        self._paint_days()
+        self._apply_state()
+        self._refresh_chips()
+        self.settings.save()
+
+    def _set_days(self, days: list[int]) -> None:
+        self.settings.schedule_days = sorted(days)
+        self._paint_days()
+        self._apply_state()
+        self._refresh_chips()
+        self.settings.save()
+
+    def _paint_days(self) -> None:
+        for index, button in self.day_buttons.items():
+            chosen = index in self.settings.schedule_days
+            button.setChecked(chosen)
+            button.setStyleSheet(f"""
+                QPushButton {{
+                    background: {ACCENT if chosen else CARD};
+                    color: {'#3A2E05' if chosen else MUTED};
+                    border: 1px solid {ACCENT if chosen else BORDER};
+                    border-radius: 9px;
+                }}
+                QPushButton:hover {{ border-color: {ACCENT_LO}; }}
+                QPushButton:disabled {{ color: {FAINT}; background: {BG_DEEP}; border-color: {BORDER}; }}
+            """)
+
+    def _sync_schedule_controls(self) -> None:
+        on = self.settings.schedule_enabled
+        widgets = [self.start_hour, self.start_minute, self.end_hour, self.end_minute,
+                   self.weekdays_button, self.alldays_button]
+        widgets += list(self.day_buttons.values())
+        for widget in widgets:
+            widget.setEnabled(on)
+
+    def _schedule_summary(self) -> str:
+        if not self.settings.schedule_enabled:
+            return "any time"
+        start, end = self.settings.schedule_start, self.settings.schedule_end
+        return f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+
     def _apply_state(self) -> None:
         paused = self.settings.paused
+        scheduled = self._scheduled()
+        if paused:
+            badge, background, colour = "PAUSED", "#FBE9C9", "#8A6A00"
+            headline = "Paused"
+        elif not scheduled:
+            badge, background, colour = "SCHEDULED", "#F3E7CC", "#7A5A00"
+            headline = "Outside active hours"
+        else:
+            badge, background, colour = "RUNNING", ACCENT_SOFT, "#7A5F00"
+            headline = "Keeping Slack awake"
         self.pause_button.setText("Resume" if paused else "Pause")
         self.action_pause.setText("Resume" if paused else "Pause")
-        self.status_badge.setText("PAUSED" if paused else "RUNNING")
+        self.status_badge.setText(badge)
         self.status_badge.setStyleSheet(
-            f"QLabel {{ background: {'#FBE9C9' if paused else ACCENT_SOFT};"
-            f" color: {'#8A6A00' if paused else '#7A5F00'};"
+            f"QLabel {{ background: {background}; color: {colour};"
             f" border-radius: 9px; padding: 5px 10px; }}"
         )
-        self.headline.setText("Paused" if paused else "Keeping Slack awake")
-        if self.settings.keep_awake and not paused:
+        self.headline.setText(headline)
+        if self.settings.keep_awake and not paused and scheduled:
             set_awake(True)
             self._awake_applied = True
         else:
@@ -1050,23 +1286,50 @@ class MainWindow(QMainWindow):
         tone = {"running": "ok", "in tray": "banana"}.get(state, "muted")
         self.chip_slack.set(state, tone)
         self.chip_threshold.set(f"{self.settings.interval_minutes} min")
-        self.chip_sleep.set("on" if self.settings.keep_awake and not self.settings.paused else "off",
-                            "ok" if self.settings.keep_awake and not self.settings.paused else "muted")
+        self.chip_sleep.set("on" if self.settings.keep_awake and self._active() else "off",
+                            "ok" if self.settings.keep_awake and self._active() else "muted")
+        if self.settings.schedule_enabled:
+            self.chip_schedule.set(self._schedule_summary(),
+                                   "ok" if self._scheduled() else "warn")
+        else:
+            self.chip_schedule.set("any time", "muted")
 
     def _update_ring(self) -> None:
+        now = datetime.now()
+        if self.settings.paused:
+            self.ring.set_state(0.0, "--:--", "paused", "PAUSED")
+            self.subline.setText("Paused - resume from the button above")
+            return
+        if not self._scheduled():
+            seconds = seconds_until_active(now, self.settings.schedule_start,
+                                           self.settings.schedule_end, self.settings.schedule_days)
+            hours, rest = divmod(max(0, seconds), 3600)
+            minutes, secs = divmod(rest, 60)
+            caption = f"{hours:02d}:{minutes:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+            self.ring.set_state(0.0, caption, "idle", "RESUMES IN")
+            start = f"{self.settings.schedule_start // 60:02d}:{self.settings.schedule_start % 60:02d}"
+            self.subline.setText(f"Outside active hours - back at {start}")
+            return
         total = max(1, self.settings.interval_minutes * 60)
         remaining = max(0.0, self.next_check_at - time.time())
         progress = 1.0 - remaining / total
-        state = "paused" if self.settings.paused else "running"
-        caption = "--:--" if self.settings.paused else f"{int(remaining) // 60:02d}:{int(remaining) % 60:02d}"
-        self.ring.set_state(progress, caption, state)
-        if not self.settings.paused:
-            self.subline.setText(f"Next check in {int(remaining) // 60:02d}:{int(remaining) % 60:02d}")
+        caption = f"{int(remaining) // 60:02d}:{int(remaining) % 60:02d}"
+        self.ring.set_state(progress, caption, "running", "UNTIL NEXT CHECK")
+        self.subline.setText(f"Next check in {caption}")
 
     # -- actions ------------------------------------------------------------
 
     def tick(self) -> None:
-        if not self.settings.paused:
+        active = self._active()
+        if active != getattr(self, "_was_active", None):
+            self._was_active = active
+            if active:
+                self.next_check_at = time.time() + self.settings.interval_minutes * 60
+                self.timeline.add("Active hours began", "ok")
+            elif not self.settings.paused:
+                self.timeline.add("Outside active hours - paused", "warn")
+            self._apply_state()
+        if active:
             self.settings.awake_seconds += 1
             if time.time() >= self.next_check_at:
                 self.run_check(manual=False)
@@ -1081,7 +1344,7 @@ class MainWindow(QMainWindow):
         idle = idle_seconds()
         threshold = self.settings.interval_minutes * 60
         did_nudge = False
-        if not self.settings.paused and (manual or idle >= min(threshold, 60)):
+        if (manual or self._active()) and (manual or idle >= min(threshold, 60)):
             if self.settings.bring_slack_forward:
                 window = find_slack_window()
                 if window and focus_window(window):
@@ -1098,7 +1361,7 @@ class MainWindow(QMainWindow):
         self.settings.checks += 1
         self.next_check_at = time.time() + self.settings.interval_minutes * 60
         if manual and not did_nudge:
-            self.timeline.add("Manual check — machine already active", "ok")
+            self.timeline.add("Manual check - machine already active", "ok")
         self._refresh_stats()
         self._update_ring()
 
@@ -1209,11 +1472,15 @@ def main() -> int:
     window = MainWindow(settings)
     window.show()
     paint_titlebar(window)
+    window.check_button.setFocus()
+    QTimer.singleShot(0, lambda: window.right_scroll.verticalScrollBar().setValue(0))
 
     # Design preview: --shot=<path> renders the window and exits.
     shot = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--shot=")), None)
     if shot:
         def _save_preview() -> None:
+            window.toggle_schedule.setChecked(True)
+            window.right_scroll.verticalScrollBar().setValue(0)
             window.last_nudge.setText(datetime.now().strftime("%H:%M"))
             window.last_nudge_sub.setText("machine was idle 6m 12s")
             window.timeline.add("Brought Slack to the front", "ok")

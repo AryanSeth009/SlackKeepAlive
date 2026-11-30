@@ -21,6 +21,9 @@ scheduled tasks, no command-line daemons, no account, no network calls.
 ## Features
 
 * **5-minute idle checks** (3 / 5 / 10 / 15 minutes), with a countdown ring
+* **Active hours** - work only inside a window you set (for example 09:00-18:00
+  on weekdays). Outside it the app pauses by itself, releases sleep prevention
+  and counts down to the next start; overnight windows are supported
 * **Quiet nudge** — a 2 px pointer move, then back
 * **Optional bring-forward** — raise Slack before nudging
 * **Sleep prevention** — holds off system and display sleep while running
@@ -67,6 +70,11 @@ Useful switches: `-NoAutostart`, `-NoShortcuts`, `-NoLaunch`.
   `Ctrl+Q` with the window focused.
 * **Pause** stops the checks and releases the sleep block; **Check now** nudges
   immediately.
+* **Active hours only** - switch it on, pick the start and end time from the
+  dropdowns, and choose the days (M T W T F S S, plus *Weekdays* / *All*). The
+  badge reads `SCHEDULED` and the ring counts down to the next start while you
+  are outside the window. Overnight windows such as 22:00-06:00 belong to the day
+  they start on.
 * Settings are saved to `%APPDATA%\SlackKeepAlive\settings.json`; today's
   counters reset at midnight.
 
@@ -78,6 +86,7 @@ Useful switches: `-NoAutostart`, `-NoShortcuts`, `-NoLaunch`.
 | Nudge | `SetCursorPos` 2 px and back, once per interval when idle |
 | Slack | Any process whose image name contains `slack`, and any window it owns; the window title is never required. A title match is the last resort (browser tab), and no window at all reports `in tray` |
 | Awake | `SetThreadExecutionState(ES_SYSTEM_REQUIRED \| ES_DISPLAY_REQUIRED)` held while running |
+| Schedule | inside the configured window on the chosen weekdays; outside it no checks run, sleep prevention is released, and the ring counts down to the next start |
 
 Everything is standard Windows API through `ctypes`; PyQt6 is the only
 dependency, and only for the window.
